@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WebGL Vortex - Phase 1</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+  #container { position: fixed; top: 0; left: 0; width: 100%; height: 100%; }
+  #debug {
+    position: fixed; top: 12px; left: 12px;
+    color: #0f0; font: 12px monospace; z-index: 10;
+    pointer-events: none; background: rgba(0,0,0,0.65);
+    padding: 8px 12px; border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div id="container"></div>
+<div id="debug"></div>
+
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+const CONFIG = {
+  particleCount: 0,
+  gridSize: 120,
+  gridSpacing: 1.2,
+  vortexStrength: 1.0,
+  funnelDepth: 55.0,
+  columnHeight: 48.0,
+  bloomStrength: 1.0,
+  cameraShakeAmount: 0.3,
+  tunnelBlockCount: 300,
+  timelineDuration: 21.7,
+  maxRadius: 0,
+  showDebug: true
+};
+
+CONFIG.particleCount = CONFIG.gridSize * CONFIG.gridSize;
+CONFIG.maxRadius = (CONFIG.gridSize * CONFIG.gridSpacing / 2) * Math.SQRT2;
+
+const PARTICLE_VERTEX = `
+attribute vec3 aBasePosition;
+attribute float aRandom;
+attribute float aScale;
+attribute float aType;
+
+uniform float uTime;
+uniform float uMaxRadius;
+uniform float uFlatWeight;
+uniform float uTunnelWeight;
+uniform float uFunnelWeight;
+uniform float uColumnWeight;
+uniform float uThinStemWeight;
+uniform float uCanopyWeight;
+uniform float uGreenReturnWeight;
+uniform float uFunnelDepth;
+uniform float uPointSize;
+uniform float uPixelRatio;
+
+varying float vCenterForce;
+varying float vR;
+varying float vRandom;
+varying float vY;
+varying float vType;
+
+void main() {
+  vec2 baseXZ = aBasePosition.xz;
+  float r = length(baseXZ);
+  float theta = atan(baseXZ.y, baseXZ.x);
+  float center = smoothstep(uMaxRadius, 0.0, r);
+
+  float flatTheta = theta + uTime * (0.25 + center * 2.8);
+  float flatRadius = mix(r, r * 0.72, center * 0.25);
+  float smallWave = sin(aBasePosition.x * 0.15 + uTime * 1.2) * 0.4
+                  + cos(aBasePosition.z * 0.12 + uTime) * 0.4;
+  vec3 flatPos = vec3(cos(flatTheta) * flatRadius, smallWave, sin(flatTheta) * flatRadius);
+
+  vec3 finalPos = flatPos;
+
+  vec4 mvPosition = modelViewMatrix * vec4(finalPos, 1.0);
+  gl_Position = projectionMatrix * mvPosition;
+
+  float size = uPointSize * aScale * uPixelRatio * (250.0 / -mvPosition.z);
+  gl_PointSize = clamp(size, 0.4, 14.0);
+
+  vCenterForce = center;
+  vR = r;
+  vRandom = aRandom;
+  vY = finalPos.y;
+  vType = aType;
+}
+`;
+
+const PARTICLE_FRAGMENT = `
+varying float vCenterForce;
+varying float vR;
+varying float vRandom;
+varying float vY;
+varying float vType;
+
+uniform float uTime;
+uniform float uMaxRadius;
+
+vec3 hsv2rgb(vec3 c) {
+  vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+  vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+  return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+void main() {
+  float d = length(gl_PointCoord - 0.5) * 2.0;
+  float glow = 1.0 - smoothstep(0.0, 1.0, d);
+  glow = pow(glow, 1.8);
+
+  if (glow < 0.015) discard;
+
+  float hue = 0.17 - vCenterForce * 0.09 + vR * 0.0009 + vRandom * 0.045;
+  float sat = 0.55 + vCenterForce * 0.45;
+  float val = 0.35 + glow * 0.65 + vCenterForce * 0.35;
+
+  vec3 color = hsv2rgb(vec3(hue, sat, val));
+  float alpha = glow * (0.55 + vCenterForce * 0.45);
+
+  gl_FragColor = vec4(color * 1.6, alpha);
+}
+`;
+
+const CAMERA_KEYFRAMES = [
+  { t: 0.0,  pos: [0, 58, 105],  look: [0, -2, 0] },
+  { t: 0.9,  pos: [0, 55, 95],   look: [0, -2, 0] },
+  { t: 1.0,  pos: [0, 7, 95],    look: [0, 1, 0] },
+  { t: 1.8,  pos: [-4, 6, 75],   look: [0, 0, -18] },
+  { t: 2.4,  pos: [-10, 7, 55],  look: [0, 0, -22] },
+  { t: 3.5,  pos: [10, 34, 85],  look: [0, -2, 0] },
+  { t: 5.2,  pos: [14, 45, 92],  look: [0, -6, 0] },
+];
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+function smootherstep(edge0, edge1, x) {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+  return t * t * (3.0 - 2.0 * t);
+}
+
+function easeInQuad(t) { return t * t; }
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+
+function lerpV3(out, a, b, t) {
+  out[0] = lerp(a[0], b[0], t);
+  out[1] = lerp(a[1], b[1], t);
+  out[2] = lerp(a[2], b[2], t);
+}
+
+function getCameraKeyframe(animTime) {
+  const kfs = CAMERA_KEYFRAMES;
+  if (animTime <= kfs[0].t) return { pos: kfs[0].pos, look: kfs[0].look };
+  if (animTime >= kfs[kfs.length - 1].t) return { pos: kfs[kfs.length - 1].pos, look: kfs[kfs.length - 1].look };
+
+  for (let i = 0; i < kfs.length - 1; i++) {
+    if (animTime >= kfs[i].t && animTime <= kfs[i + 1].t) {
+      const segDur = kfs[i + 1].t - kfs[i].t;
+      if (segDur === 0) return { pos: kfs[i].pos, look: kfs[i].look };
+      const raw = clamp((animTime - kfs[i].t) / segDur, 0, 1);
+
+      const isJumpCut = (kfs[i].t === 0.9 && kfs[i + 1].t === 1.0);
+      const t = isJumpCut ? easeInQuad(raw) : smootherstep(0, 1, raw);
+
+      const pos = [0, 0, 0];
+      const look = [0, 0, 0];
+      lerpV3(pos, kfs[i].pos, kfs[i + 1].pos, t);
+      lerpV3(look, kfs[i].look, kfs[i + 1].look, t);
+      return { pos, look };
+    }
+  }
+  return { pos: kfs[0].pos, look: kfs[0].look };
+}
+
+function computeTimelineWeights(animTime) {
+  const D = CONFIG.timelineDuration;
+
+  function win(fadeInStart, fadeInEnd, fadeOutStart, fadeOutEnd) {
+    const t = animTime;
+    const fi = smootherstep(fadeInStart, fadeInEnd, t);
+    const fo = 1.0 - smootherstep(fadeOutStart, fadeOutEnd, t);
+    return fi * fo;
+  }
+
+  const flat = win(0.0, 0.3, 21.0, 21.7);
+  const tunnel = win(1.0, 1.5, 2.4, 2.6) + win(17.8, 18.2, 19.2, 19.4);
+  const funnel = win(5.2, 5.8, 8.0, 8.5);
+  const column = win(8.0, 8.5, 11.5, 12.0);
+  const thinStem = win(11.5, 12.0, 14.4, 15.0);
+  const canopy = win(13.0, 14.0, 17.5, 18.2);
+  const greenReturn = win(19.2, 19.5, 21.7, 21.7);
+
+  const total = flat + tunnel + funnel + column + thinStem + canopy + greenReturn;
+
+  return {
+    flat: total > 0.0001 ? flat / total : 1.0,
+    tunnel: total > 0.0001 ? tunnel / total : 0.0,
+    funnel: total > 0.0001 ? funnel / total : 0.0,
+    column: total > 0.0001 ? column / total : 0.0,
+    thinStem: total > 0.0001 ? thinStem / total : 0.0,
+    canopy: total > 0.0001 ? canopy / total : 0.0,
+    greenReturn: total > 0.0001 ? greenReturn / total : 0.0,
+  };
+}
+
+function createParticles() {
+  const count = CONFIG.particleCount;
+  const gs = CONFIG.gridSize;
+  const spacing = CONFIG.gridSpacing;
+
+  const basePositions = new Float32Array(count * 3);
+  const randoms = new Float32Array(count);
+  const scales = new Float32Array(count);
+  const types = new Float32Array(count);
+
+  let idx = 0;
+  for (let i = 0; i < gs; i++) {
+    for (let j = 0; j < gs; j++) {
+      basePositions[idx * 3]     = (i - gs / 2) * spacing;
+      basePositions[idx * 3 + 1] = 0.0;
+      basePositions[idx * 3 + 2] = (j - gs / 2) * spacing;
+      randoms[idx] = Math.random();
+      scales[idx]  = 0.5 + Math.random() * 1.5;
+      types[idx]   = Math.floor(Math.random() * 3);
+      idx++;
+    }
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position',      new THREE.BufferAttribute(basePositions, 3));
+  geometry.setAttribute('aBasePosition', new THREE.BufferAttribute(basePositions, 3));
+  geometry.setAttribute('aRandom',       new THREE.BufferAttribute(randoms, 1));
+  geometry.setAttribute('aScale',        new THREE.BufferAttribute(scales, 1));
+  geometry.setAttribute('aType',         new THREE.BufferAttribute(types, 1));
+
+  const material = new THREE.ShaderMaterial({
+    vertexShader: PARTICLE_VERTEX,
+    fragmentShader: PARTICLE_FRAGMENT,
+    uniforms: {
+      uTime:               { value: 0 },
+      uMaxRadius:          { value: CONFIG.maxRadius },
+      uFlatWeight:         { value: 1 },
+      uTunnelWeight:       { value: 0 },
+      uFunnelWeight:       { value: 0 },
+      uColumnWeight:       { value: 0 },
+      uThinStemWeight:     { value: 0 },
+      uCanopyWeight:       { value: 0 },
+      uGreenReturnWeight:  { value: 0 },
+      uFunnelDepth:        { value: CONFIG.funnelDepth },
+      uPointSize:          { value: 3.2 },
+      uPixelRatio:         { value: Math.min(window.devicePixelRatio, 2) },
+    },
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    transparent: true,
+  });
+
+  const points = new THREE.Points(geometry, material);
+  points.frustumCulled = false;
+  return points;
+}
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.getElementById('container').appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+scene.fog = new THREE.FogExp2(0x000000, 0.000025);
+
+const camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.5, 600);
+camera.position.set(0, 58, 105);
+camera.lookAt(0, -2, 0);
+
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+
+const bloomPass = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight),
+  1.0, 0.5, 0.1
+);
+composer.addPass(bloomPass);
+
+const particles = createParticles();
+scene.add(particles);
+
+const clock = new THREE.Clock();
+const debugEl = document.getElementById('debug');
+
+const _posA = [0, 0, 0];
+const _lookA = [0, 0, 0];
+const _posB = [0, 0, 0];
+const _lookB = [0, 0, 0];
+
+function animate() {
+  requestAnimationFrame(animate);
+
+  const elapsed = clock.getElapsedTime();
+  const animTime = elapsed % CONFIG.timelineDuration;
+
+  const weights = computeTimelineWeights(animTime);
+
+  const uniforms = particles.material.uniforms;
+  uniforms.uTime.value              = animTime;
+  uniforms.uFlatWeight.value        = weights.flat;
+  uniforms.uTunnelWeight.value      = weights.tunnel;
+  uniforms.uFunnelWeight.value      = weights.funnel;
+  uniforms.uColumnWeight.value      = weights.column;
+  uniforms.uThinStemWeight.value    = weights.thinStem;
+  uniforms.uCanopyWeight.value      = weights.canopy;
+  uniforms.uGreenReturnWeight.value = weights.greenReturn;
+
+  const kf = getCameraKeyframe(animTime);
+  camera.position.set(kf.pos[0], kf.pos[1], kf.pos[2]);
+  camera.lookAt(kf.look[0], kf.look[1], kf.look[2]);
+
+  bloomPass.strength = CONFIG.bloomStrength;
+
+  composer.render();
+
+  if (CONFIG.showDebug) {
+    const phaseLabels = [];
+    if (weights.flat > 0.3) phaseLabels.push('旋涡盘');
+    if (weights.tunnel > 0.3) phaseLabels.push('低空通道');
+    if (weights.funnel > 0.3) phaseLabels.push('漏斗');
+    if (weights.column > 0.3) phaseLabels.push('粗柱');
+    if (weights.thinStem > 0.3) phaseLabels.push('细柱');
+    if (weights.canopy > 0.3) phaseLabels.push('穹顶');
+    if (weights.greenReturn > 0.3) phaseLabels.push('回归');
+
+    debugEl.textContent =
+      `Phase 1 | t=${animTime.toFixed(2)}s | ` +
+      `阶段: ${phaseLabels.join('+') || '—'} | ` +
+      `cam=(${camera.position.x.toFixed(0)},${camera.position.y.toFixed(0)},${camera.position.z.toFixed(0)})`;
+  }
+}
+
+window.addEventListener('resize', () => {
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h);
+  composer.setSize(w, h);
+});
+
+animate();
+</script>
+</body>
+</html>
