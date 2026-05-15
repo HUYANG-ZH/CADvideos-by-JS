@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>WebGL Vortex - Phase 1</title>
+<title>WebGL Vortex - Phase 2</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
   html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
@@ -44,7 +44,6 @@ const CONFIG = {
   columnHeight: 48.0,
   bloomStrength: 1.0,
   cameraShakeAmount: 0.3,
-  tunnelBlockCount: 300,
   timelineDuration: 21.7,
   maxRadius: 0,
   showDebug: true
@@ -140,6 +139,134 @@ void main() {
 }
 `;
 
+
+
+const TUNNEL_VERTEX = `
+attribute vec3 aBasePosition;
+attribute float aRandom;
+uniform float uTime;
+uniform float uTunnelAlpha;
+uniform float uPointSize;
+uniform float uPixelRatio;
+uniform float uSpeed;
+varying float vAlpha;
+varying float vRandom;
+varying float vR;
+void main() {
+  float angle = aBasePosition.x + uTime * 0.45;
+  float r = aBasePosition.y;
+  float z = aBasePosition.z - uTime * uSpeed;
+  z = mod(z + 280.0, 280.0) - 140.0;
+  float yOff = sin(aRandom * 37.0 + uTime * 0.6) * 0.5
+             + cos(aRandom * 29.0 + uTime * 0.4) * 0.5;
+  yOff *= r * 0.25 + 2.5;
+  vec3 pos = vec3(cos(angle) * r, yOff, z);
+  vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+  gl_Position = projectionMatrix * mvPosition;
+  float size = uPointSize * uPixelRatio * (280.0 / -mvPosition.z);
+  gl_PointSize = clamp(size * (0.5 + aRandom * 0.9), 0.3, 10.0);
+  vAlpha = uTunnelAlpha;
+  vRandom = aRandom;
+  vR = r;
+}
+`;
+
+const TUNNEL_FRAGMENT = `
+varying float vAlpha;
+varying float vRandom;
+varying float vR;
+uniform float uIsSecondPass;
+vec3 hsv2rgb(vec3 c) {
+  vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+  vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+  return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+void main() {
+  vec2 uv = gl_PointCoord - 0.5;
+  float streak = 1.0 - smoothstep(0.0, 1.0, abs(uv.y) * 3.5 + abs(uv.x) * 2.2);
+  streak = pow(streak, 0.7);
+  float d = length(uv) * 2.0;
+  float glow = 1.0 - smoothstep(0.0, 1.0, d);
+  glow = pow(glow, 2.2);
+  float combined = max(streak * 0.75, glow * 0.6);
+  if (combined < 0.008 || vAlpha < 0.005) discard;
+  float hue;
+  if (uIsSecondPass > 0.5) {
+    hue = 0.20 + vRandom * 0.14;
+  } else {
+    hue = 0.13 + vRandom * 0.09;
+  }
+  float sat = 0.45 + vRandom * 0.35;
+  float val = 0.30 + combined * 0.70;
+  vec3 color = hsv2rgb(vec3(hue, sat, val));
+  float alpha = vAlpha * combined * 0.58;
+  gl_FragColor = vec4(color * 2.0, alpha);
+}
+`;
+
+const TUNNEL_COUNT = 3500;
+
+function createTunnelParticles() {
+  const basePositions = new Float32Array(TUNNEL_COUNT * 3);
+  const randoms = new Float32Array(TUNNEL_COUNT);
+
+  const ringCount = 60;
+  const perRing = Math.floor(TUNNEL_COUNT / ringCount);
+
+  let idx = 0;
+  for (let ring = 0; ring < ringCount; ring++) {
+    const ringRadius = 8.0 + (ring / ringCount) * CONFIG.maxRadius * 0.72;
+    for (let p = 0; p < perRing && idx < TUNNEL_COUNT; p++) {
+      const angle = (p / perRing) * Math.PI * 2 + Math.random() * 0.3;
+      basePositions[idx * 3]     = angle;
+      basePositions[idx * 3 + 1] = ringRadius * (0.85 + Math.random() * 0.3);
+      basePositions[idx * 3 + 2] = (Math.random() - 0.5) * 280.0;
+      randoms[idx] = Math.random();
+      idx++;
+    }
+  }
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position',      new THREE.BufferAttribute(basePositions, 3));
+  geometry.setAttribute('aBasePosition', new THREE.BufferAttribute(basePositions, 3));
+  geometry.setAttribute('aRandom',       new THREE.BufferAttribute(randoms, 1));
+
+  const material = new THREE.ShaderMaterial({
+    vertexShader: TUNNEL_VERTEX,
+    fragmentShader: TUNNEL_FRAGMENT,
+    uniforms: {
+      uTime:          { value: 0 },
+      uTunnelAlpha:   { value: 0 },
+      uPointSize:     { value: 3.0 },
+      uPixelRatio:    { value: Math.min(window.devicePixelRatio, 2) },
+      uSpeed:         { value: 48.0 },
+      uIsSecondPass:  { value: 0 },
+    },
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    transparent: true,
+  });
+
+  const points = new THREE.Points(geometry, material);
+  points.frustumCulled = false;
+  points.visible = false;
+  return points;
+}
+
+function updateTunnelParticles(tp, animTime, tunnelWeight, isSecondPass) {
+  const alpha = clamp(tunnelWeight * 0.95, 0, 0.75);
+  if (alpha < 0.002) {
+    tp.visible = false;
+    tp.material.uniforms.uTunnelAlpha.value = 0;
+    return;
+  }
+  tp.visible = true;
+  tp.material.uniforms.uTime.value = animTime;
+  tp.material.uniforms.uTunnelAlpha.value = alpha;
+  tp.material.uniforms.uSpeed.value = isSecondPass ? 60.0 : 48.0;
+  tp.material.uniforms.uIsSecondPass.value = isSecondPass ? 1 : 0;
+}
+
 const CAMERA_KEYFRAMES = [
   { t: 0.0,  pos: [0, 58, 105],  look: [0, -2, 0] },
   { t: 0.9,  pos: [0, 55, 95],   look: [0, -2, 0] },
@@ -148,6 +275,18 @@ const CAMERA_KEYFRAMES = [
   { t: 2.4,  pos: [-10, 7, 55],  look: [0, 0, -22] },
   { t: 3.5,  pos: [10, 34, 85],  look: [0, -2, 0] },
   { t: 5.2,  pos: [14, 45, 92],  look: [0, -6, 0] },
+  { t: 6.8,  pos: [8, 36, 85],   look: [0, -24, 0] },
+  { t: 8.8,  pos: [0, 23, 82],   look: [0, -34, 0] },
+  { t: 10.5, pos: [-8, 18, 92],  look: [0, -28, 0] },
+  { t: 12.4, pos: [0, 18, 118],  look: [0, -26, 0] },
+  { t: 13.8, pos: [0, 16, 125],  look: [0, -24, 0] },
+  { t: 15.8, pos: [8, 20, 105],  look: [0, -18, 0] },
+  { t: 17.2, pos: [4, 17, 82],   look: [0, -8, -12] },
+  { t: 18.2, pos: [0, 7, 72],    look: [0, 1, -24] },
+  { t: 18.7, pos: [8, 6, 55],    look: [0, 1, -45] },
+  { t: 19.2, pos: [5, 8, 50],    look: [0, 0, -30] },
+  { t: 20.3, pos: [0, 42, 92],   look: [0, -2, 0] },
+  { t: 21.7, pos: [0, 58, 105],  look: [0, -2, 0] },
 ];
 
 function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
@@ -202,7 +341,7 @@ function computeTimelineWeights(animTime) {
   }
 
   const flat = win(0.0, 0.3, 21.0, 21.7);
-  const tunnel = win(1.0, 1.5, 2.4, 2.6) + win(17.8, 18.2, 19.2, 19.4);
+  const tunnel = win(0.8, 1.5, 2.4, 3.5) + win(17.3, 18.2, 19.2, 20.2);
   const funnel = win(5.2, 5.8, 8.0, 8.5);
   const column = win(8.0, 8.5, 11.5, 12.0);
   const thinStem = win(11.5, 12.0, 14.4, 15.0);
@@ -307,13 +446,11 @@ composer.addPass(bloomPass);
 const particles = createParticles();
 scene.add(particles);
 
+const tunnelParticles = createTunnelParticles();
+scene.add(tunnelParticles);
+
 const clock = new THREE.Clock();
 const debugEl = document.getElementById('debug');
-
-const _posA = [0, 0, 0];
-const _lookA = [0, 0, 0];
-const _posB = [0, 0, 0];
-const _lookB = [0, 0, 0];
 
 function animate() {
   requestAnimationFrame(animate);
@@ -334,10 +471,21 @@ function animate() {
   uniforms.uGreenReturnWeight.value = weights.greenReturn;
 
   const kf = getCameraKeyframe(animTime);
-  camera.position.set(kf.pos[0], kf.pos[1], kf.pos[2]);
+
+  const tunnelSmooth = weights.tunnel;
+  const isSecondPass = animTime > 16.0;
+
+  let shakeX = 0, shakeY = 0;
+  if (tunnelSmooth > 0.01) {
+    shakeX = (Math.sin(elapsed * 23.7) * 0.5 + Math.cos(elapsed * 17.3) * 0.3) * CONFIG.cameraShakeAmount * tunnelSmooth * 2.4;
+    shakeY = (Math.cos(elapsed * 19.1) * 0.4 + Math.sin(elapsed * 13.5) * 0.3) * CONFIG.cameraShakeAmount * tunnelSmooth * 2.4;
+  }
+  camera.position.set(kf.pos[0] + shakeX, kf.pos[1] + shakeY, kf.pos[2]);
   camera.lookAt(kf.look[0], kf.look[1], kf.look[2]);
 
-  bloomPass.strength = CONFIG.bloomStrength;
+  bloomPass.strength = CONFIG.bloomStrength + tunnelSmooth * 2.1;
+
+  updateTunnelParticles(tunnelParticles, animTime, weights.tunnel, isSecondPass);
 
   composer.render();
 
@@ -352,7 +500,8 @@ function animate() {
     if (weights.greenReturn > 0.3) phaseLabels.push('回归');
 
     debugEl.textContent =
-      `Phase 1 | t=${animTime.toFixed(2)}s | ` +
+      `Phase 2 | t=${animTime.toFixed(2)}s | ` +
+      `tunnel=${tunnelSmooth.toFixed(2)} | ` +
       `阶段: ${phaseLabels.join('+') || '—'} | ` +
       `cam=(${camera.position.x.toFixed(0)},${camera.position.y.toFixed(0)},${camera.position.z.toFixed(0)})`;
   }
